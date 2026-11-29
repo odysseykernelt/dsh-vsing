@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 import { defineTool } from '@deepseek-ai/dsh-tools';
 
+import { createDawBridge, collectCapture, listCaptureFiles, readCapture } from './lib/dawbridge.js';
 import { createEmbedHelper } from './lib/embed.js';
 import { draftNotes, importLyrics, summary, toLrc, toUstx } from './lib/project.js';
 import { applyImport, decodeProjectText, detectFormat, parseProject } from './lib/ustx.js';
@@ -122,6 +123,16 @@ export function apply(ctx, config) {
   });
   ctx.effect(() => () => { void embed.dispose(); }, 'dsh-vsing: embed helper');
 
+  // DAW 假插件桥：OpenUtau 通过它把 USTX 和分 part 音频交过来。
+  // 采集目录固定放在工程库旁边（<projects>/../daw），桥是全局一个，不跟工程绑定。
+  const captureDir = join(root, '..', 'daw');
+  const daw = createDawBridge({
+    scriptPath: join(PACKAGE_DIR, 'engine', 'dawbridge.mjs'),
+    cwd: PACKAGE_DIR,
+    outDir: captureDir,
+  });
+  ctx.effect(() => () => { daw.dispose(); }, 'dsh-vsing: daw bridge');
+
   /* -------------------------------- routes -------------------------------- */
 
   ctx.inject(['webServer'], (host) => {
@@ -130,7 +141,7 @@ export function apply(ctx, config) {
         kind: 'prefix',
         path: ROUTE_PREFIX,
         handler: (req, res) => {
-          void handleRoute(req, res, root, extraOpenUtauDirs, embed);
+          void handleRoute(req, res, root, extraOpenUtauDirs, embed, { daw, captureDir });
         },
       }),
       'dsh-vsing: workbench api',
@@ -282,6 +293,41 @@ async function importProjectFile(project, filePath, formatHint) {
         return { ok: true, file, imported: info, ...summary(project) };
       } catch (error) {
         return failure(error, 'import_failed');
+      }
+    },
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'wb_daw',
+    description: [
+      '和本机 OpenUtau 的 DAW 桥打交道（OpenUtau ≥ 0.1.576 的「工具 → DAW 集成」）。',
+      'status：看桥有没有在等、OpenUtau 连上没有、收到了几个 part。',
+      'start：起桥（会往 %TEMP%\\OpenUtau\\PluginServers 写发现文件，OpenUtau 里才看得到 DSH Workbench）。',
+      'collect：把收到的分 part 音频按时间叠成一条 vocal.wav（44.1k float32 立体声，不做任何渲染）。',
+      'stop：收桥。音频跟着 OpenUtau 自己的渲染走，没渲染过的 part 收不到——这是它的机制，不是失败。',
+    ].join('\n'),
+    parameters: {
+      action: { type: 'string', required: true, enum: ['status', 'start', 'stop', 'collect'], description: '要做的动作' },
+    },
+    output: JSON_OUTPUT,
+    async execute(args) {
+      try {
+        const action = String(args.action ?? 'status');
+        if (action === 'start') {
+          const answer = await daw.start();
+          return { ...answer, captureDir };
+        }
+        if (action === 'stop') {
+          return { ok: true, ...daw.stop() };
+        }
+        if (action === 'collect') {
+          const capture = await readCapture(captureDir);
+          return await collectCapture(captureDir, capture);
+        }
+        const capture = await readCapture(captureDir);
+        return { ok: true, bridge: daw.status(), captureDir, capture, files: await listCaptureFiles(captureDir) };
+      } catch (error) {
+        return failure(error, 'daw_failed');
       }
     },
   }));
@@ -442,7 +488,8 @@ async function exists(path) {
   }
 }
 
-async function handleRoute(req, res, root, extraOpenUtauDirs, embed) {
+async function handleRoute(req, res, root, extraOpenUtauDirs, embed, extra = {}) {
+  const { daw, captureDir } = extra;
   const url = new URL(req.url ?? '/', 'http://localhost');
   const subPath = url.pathname.slice(ROUTE_PREFIX.length) || '/';
   const parts = subPath.split('/').filter(Boolean);
@@ -526,6 +573,40 @@ async function handleRoute(req, res, root, extraOpenUtauDirs, embed) {
       }
       const answer = await embed.send({ cmd: 'launch', path: target });
       sendJson(res, answer.ok ? 200 : 400, { ok: answer.ok, ...answer });
+      return;
+    }
+
+    if (req.method === 'GET' && subPath === '/daw/status') {
+      sendJson(res, 200, {
+        ok: true,
+        bridge: daw.status(),
+        captureDir,
+        capture: await readCapture(captureDir),
+        files: await listCaptureFiles(captureDir),
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && subPath === '/daw/start') {
+      const answer = await daw.start();
+      sendJson(res, answer.ok ? 200 : 400, { ...answer, captureDir });
+      return;
+    }
+
+    if (req.method === 'POST' && subPath === '/daw/stop') {
+      sendJson(res, 200, { ok: true, ...daw.stop() });
+      return;
+    }
+
+    if (req.method === 'POST' && subPath === '/daw/collect') {
+      const capture = await readCapture(captureDir);
+      const answer = await collectCapture(captureDir, capture);
+      sendJson(res, answer.ok ? 200 : 400, answer);
+      return;
+    }
+
+    if (req.method === 'GET' && subPath === '/daw/log') {
+      sendJson(res, 200, { ok: true, log: daw.logs() });
       return;
     }
 
