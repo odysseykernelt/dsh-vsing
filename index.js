@@ -22,6 +22,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 
 import { createEmbedHelper } from './lib/embed.js';
 import { draftNotes, importLyrics, summary, toLrc, toUstx } from './lib/project.js';
+import { applyImport, decodeProjectText, detectFormat, parseProject } from './lib/ustx.js';
 import {
   createProject,
   defaultRoot,
@@ -234,6 +235,53 @@ export function apply(ctx, config) {
         return { ok: true, file, ...summary(project) };
       } catch (error) {
         return failure(error, 'notes_failed');
+      }
+    },
+  }));
+
+/**
+ * Read a .ustx / .ust file into the project. Imported timing is measured (it
+ * came from a file), so this is the one path that writes `estimated: false`.
+ */
+async function importProjectFile(project, filePath, formatHint) {
+  const target = String(filePath ?? '').trim();
+  if (!target) throw new Error('要给一个工程文件路径（.ustx 或 .ust）');
+  const format = String(formatHint ?? '').trim() || detectFormat(target);
+  if (!format) throw new Error(`认不出格式：${target}；目前能读 .ustx 和 .ust`);
+  let bytes;
+  try {
+    bytes = await readFile(target);
+  } catch (error) {
+    throw new Error(`读不到文件：${target}（${messageOf(error)}）`);
+  }
+  const text = decodeProjectText(bytes);
+  const imported = parseProject(format, text);
+  if (!imported.notes.length) throw new Error('这个工程里没有音符：不覆盖现有内容');
+  applyImport(project, { ...imported, path: target, hash: '' });
+  return { format, notes: imported.notes.length, bpm: imported.bpm };
+}
+
+  ctx.tools.register(defineTool({
+    name: 'wb_import',
+    description: [
+      '把一个现成的工程读进这个工程：支持 .ustx（OpenUtau）和 .ust（UTAU）。',
+      '读进来的音符时间是文件里量出来的，provenance 记 estimated:false；BPM、拍号、歌手/渲染器一起带过来。',
+      '目前只读不写：.ust 的 Shift-JIS 编码写不回去，导出仍走 ustx。',
+    ].join('\n'),
+    parameters: {
+      id: { type: 'string', required: true, description: '工程 id' },
+      path: { type: 'string', required: true, description: '要导入的 .ustx / .ust 文件路径' },
+      format: { type: 'string', enum: ['ustx', 'ust'], description: '不给就按扩展名判断' },
+    },
+    output: JSON_OUTPUT,
+    async execute(args) {
+      try {
+        const project = await loadProject(root, String(args.id));
+        const info = await importProjectFile(project, args.path, args.format);
+        const file = await saveProject(root, project);
+        return { ok: true, file, imported: info, ...summary(project) };
+      } catch (error) {
+        return failure(error, 'import_failed');
       }
     },
   }));
@@ -520,6 +568,15 @@ async function handleRoute(req, res, root, extraOpenUtauDirs, embed) {
         draftNotes(project, { style: body.style });
         await saveProject(root, project);
         sendJson(res, 200, { ok: true, project: summary(project) });
+        return;
+      }
+
+      if (req.method === 'POST' && tail === 'import') {
+        const body = await readBody(req);
+        const project = await loadProject(root, id);
+        const imported = await importProjectFile(project, body.path, body.format);
+        await saveProject(root, project);
+        sendJson(res, 200, { ok: true, imported, project: summary(project) });
         return;
       }
 
